@@ -166,30 +166,52 @@ class CCXTSpotBroker:
                 break
             time.sleep(1.5)
 
-        try:
-            if order.get('id'):
-                self.client.cancel_order(order['id'], symbol)
-                last = self.client.fetch_order(order['id'], symbol)
-        except Exception as e:
-            print(f"[broker_gateway] Peringatan saat membatalkan order {order.get('id')}: {e}")
+        order_id = order.get('id')
+        order_side = (order.get('side') or 'buy').lower()
+        if order_id:
+            for attempt in range(1, 5):
+                try:
+                    last = self.client.fetch_order(order_id, symbol)
+                    cur_status = (last.get('status') or '').lower()
+                    if cur_status in ('closed', 'canceled'):
+                        break
+                    try:
+                        self.client.cancel_order(order_id, symbol, {'type': order_side})
+                    except Exception:
+                        self.client.cancel_order(order_id, symbol)
+                    time.sleep(0.8)
+                    last = self.client.fetch_order(order_id, symbol)
+                    if (last.get('status') or '').lower() in ('closed', 'canceled'):
+                        break
+                except Exception as e:
+                    print(f"[broker_gateway] Percobaan cancel #{attempt} order {order_id} ({symbol}) gagal: {e}")
+                    time.sleep(1.0 * attempt)
 
         filled = float(last.get('filled') or 0.0)
         if filled > 0:
             return last
+        final_status = (last.get('status') or '').lower()
+        if final_status == 'open':
+            print(f"[broker_gateway] PERINGATAN KRITIS: Order {order_id} ({symbol}) masih berstatus OPEN di exchange!")
         raise OrderNotFilledError(
             f"Limit order {symbol} tidak terisi dalam {FILL_TIMEOUT_SEC:.0f}s "
             f"(status: {last.get('status')}). Harga pasar lewat dari limit."
         )
 
     def _real_fill_price(self, order: dict, fallback: float) -> float:
+        ref = float(order.get('price') or fallback or 0.0)
         avg = order.get('average')
         if avg:
-            return float(avg)
+            val = float(avg)
+            if ref <= 0 or (0.85 * ref <= val <= 1.15 * ref):
+                return val
         cost = order.get('cost')
         filled = float(order.get('filled') or 0.0)
         if cost and filled > 0:
-            return float(cost) / filled
-        return float(order.get('price') or fallback)
+            val = float(cost) / filled
+            if ref <= 0 or (0.85 * ref <= val <= 1.15 * ref):
+                return val
+        return ref if ref > 0 else float(fallback)
 
     def _order_fee(self, order: dict) -> float:
         fee = order.get('fee') or {}
@@ -313,8 +335,10 @@ class CCXTSpotBroker:
         symbol = f"{base_curr}/{quote_curr}"
         try:
             acc_before = self.get_account_balance(symbol)
-            avail_asset = acc_before.get("asset_balance", 0.0)
-            sell_vol = self._amount_precision(symbol, min(volume, avail_asset) if avail_asset > 0 else volume)
+            avail_asset = float(acc_before.get("asset_balance") or 0.0)
+            if avail_asset <= 0:
+                raise BrokerExecutionError(f"Saldo aset {symbol} di exchange kosong (0), pembatalan jual otomatis.")
+            sell_vol = self._amount_precision(symbol, min(volume, avail_asset))
             if sell_vol <= 0:
                 raise BrokerExecutionError(f"Volume jual {symbol} nol setelah pembulatan lot.")
 

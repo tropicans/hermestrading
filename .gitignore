@@ -14,3 +14,4 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+*.bak_*

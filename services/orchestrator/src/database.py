@@ -61,6 +61,7 @@ def init_db():
         "pnl": "REAL DEFAULT 0.0",
         "fill_fee": "REAL DEFAULT 0.0",
         "exit_reason": "TEXT DEFAULT NULL",
+        "layer_num": "INTEGER DEFAULT 1",
         "closed_at": "TIMESTAMP DEFAULT NULL"
     }
 
@@ -74,14 +75,14 @@ def init_db():
 
 def record_order(trade_id: str, ticket: str, pair: str, action: str, contract_type: str, 
                  volume: float, fill_price: float, total_cost: float, remaining_balance: float, 
-                 tp: float, sl: float, status: str = "OPEN", fill_fee: float = 0.0):
+                 tp: float, sl: float, status: str = "OPEN", fill_fee: float = 0.0, layer_num: int = 1):
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
         INSERT OR REPLACE INTO orders 
-        (trade_id, ticket, pair, action, contract_type, volume, fill_price, take_profit, stop_loss, highest_price, total_cost, remaining_balance, fill_fee, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (trade_id, ticket, pair, action, contract_type, volume, fill_price, tp, sl, fill_price, total_cost, remaining_balance, fill_fee, status))
+        (trade_id, ticket, pair, action, contract_type, volume, fill_price, take_profit, stop_loss, highest_price, total_cost, remaining_balance, fill_fee, layer_num, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (trade_id, ticket, pair, action, contract_type, volume, fill_price, tp, sl, fill_price, total_cost, remaining_balance, fill_fee, layer_num, status))
     conn.commit()
     conn.close()
 

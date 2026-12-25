@@ -117,8 +117,11 @@ def generate_performance_report(date_str="now"):
                 COALESCE(SUM(CASE WHEN status = 'CLOSED' THEN pnl ELSE 0 END), 0.0),
                 COALESCE(SUM(total_cost), 0.0)
             FROM orders
+            WHERE created_at >= '2026-11-25 11:00:00'
         """)
         row = c.fetchone()
+        gross_win = float(conn.execute("SELECT COALESCE(SUM(pnl), 0) FROM orders WHERE status='CLOSED' AND pnl > 0").fetchone()[0] or 0.0)
+        gross_loss = abs(float(conn.execute("SELECT COALESCE(SUM(pnl), 0) FROM orders WHERE status='CLOSED' AND pnl < 0").fetchone()[0] or 0.0))
         conn.close()
 
         latest_balance = 0.0
@@ -144,6 +147,10 @@ def generate_performance_report(date_str="now"):
         realized_pnl = round(realized_pnl or 0.0, 2)
 
         win_rate = (win_count / closed_pos * 100.0) if closed_pos > 0 else 0.0
+        avg_win = (gross_win / win_count) if win_count > 0 else 0.0
+        avg_loss = (gross_loss / loss_count) if loss_count > 0 else 0.0
+        rr_text = f"1 : {(avg_win / avg_loss):.2f}" if avg_loss > 0 else ("∞ (Zero Loss)" if avg_win > 0 else "N/A")
+        pf_text = f"{(gross_win / gross_loss):.2f}x" if gross_loss > 0 else ("∞" if gross_win > 0 else "N/A")
         pnl_prefix = "+" if realized_pnl >= 0 else "-"
         pnl_badge = EMOJI_GREEN_CIRCLE if realized_pnl >= 0 else EMOJI_RED_CIRCLE
         mode_label = os.getenv("TRADING_MODE", "PAPER").upper()
@@ -157,6 +164,8 @@ def generate_performance_report(date_str="now"):
             f"• Exchange: <code>{EXCHANGE_ID} ({pairs_str})</code>\n"
             f"• Total Order: <code>{total_orders}</code> | Terbuka: <code>{open_pos}</code> | Selesai: <code>{closed_pos}</code>\n"
             f"• Win Rate: <code>{win_rate:.1f}%</code> ({win_count}W / {loss_count}L)\n"
+            f"• Avg Win / Loss: <code>+{fmt_curr(avg_win)}</code> / <code>-{fmt_curr(avg_loss)}</code>\n"
+            f"• Actual R:R: <code>{rr_text}</code> | Profit Factor: <code>{pf_text}</code>\n"
             f"• Perputaran Kas: <code>{fmt_curr(total_turnover)}</code>\n"
             f"• Realized PnL: {pnl_badge} <code>{pnl_prefix}{fmt_curr(abs(realized_pnl))}</code>\n"
             f"• Saldo Kas IDR: <code>{fmt_curr(latest_balance)}</code>\n"
@@ -273,7 +282,7 @@ def send_chart_image(chat_id):
             bot.send_photo(
                 chat_id,
                 chart_buf,
-                caption=f"{EMOJI_CHART} <b>{sym} Technical Overview ({EXCHANGE_ID})</b>\n• Strategi: HERMES v3 Wide-Swing 3-Layer Spot Grid (1H)\n• Mode: Spot 1:1 (Syariah)",
+                caption=f"{EMOJI_CHART} <b>{sym} Technical Overview ({EXCHANGE_ID})</b>\n• Strategi: HERMES v3 Micro-Swing 3-Layer Spot Grid (15m)\n• Mode: Spot 1:1 (Syariah)",
                 parse_mode="HTML"
             )
         except Exception as e:

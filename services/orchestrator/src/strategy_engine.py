@@ -1,3 +1,4 @@
+import math
 # -*- coding: utf-8 -*-
 import os
 import time
@@ -143,8 +144,8 @@ class EMAMomentumStrategy:
         self.step_pct = step_pct if step_pct is not None else float(os.getenv("GRID_STEP_PCT", "0.045"))
         self.tp_pct = tp_pct if tp_pct is not None else float(os.getenv("GRID_TP_PCT", "0.042"))
         self.rsi_limit = float(rsi_limit)
-        self.max_layers = int(os.getenv("GRID_MAX_LAYERS", "3"))
-        self.layer_weights = [0.25, 0.30, 0.35]
+        self.max_layers = int(os.getenv("GRID_MAX_LAYERS", "5"))
+        self.layer_weights = [0.25, 0.30, 0.35, 0.48, 0.48]
 
     def _update_candle_aggregates(self, price: float) -> None:
         if self._bucket_high == 0.0 or price > self._bucket_high:
@@ -280,7 +281,11 @@ class EMAMomentumStrategy:
             return None
 
         pair_u = pair.upper()
-        positions = [p for p in (open_positions or []) if p.get("pair") == pair_u]
+        all_pair_pos = [p for p in (open_positions or []) if p.get("pair") == pair_u]
+        if len(all_pair_pos) >= self.max_layers:
+            return None
+        # Isolasi tiket Hold Vault lama (id <= 78) agar sub-grid aktif (L4 & L5) memakai harga pasar saat ini
+        positions = [p for p in all_pair_pos if int(p.get("id", 999)) > 78]
         layer_idx = len(positions)
         if layer_idx >= self.max_layers:
             return None
@@ -293,12 +298,27 @@ class EMAMomentumStrategy:
 
         last_open = self.opens[-1] if self.opens else current_price
         last_close = self.prices[-1]
-        is_green_candle = last_close > last_open
+        is_green_candle = True  # Direct entry tanpa menunggu candle hijau penutup
 
         if spread_pct is None:
             spread_pct = MarketDataFeed._last_spread_pcts.get(pair_u, MarketDataFeed._last_spread_pct)
         max_spread = float(os.getenv("MAX_SPREAD_PCT", "0.0040"))
         spread_valid = 0 <= spread_pct <= max_spread
+
+        # HERMES v3.1: Volatilitas ternormalisasi ATR & Regime Filter (BBW Squeeze / MA16)
+        norm_atr = atr / current_price if current_price > 0 else 0.004
+        ma16 = sum(self.prices[-16:]) / min(16, len(self.prices))
+        bbw_vals = []
+        for idx_b in range(max(20, len(self.prices) - 80), len(self.prices) + 1):
+            win = self.prices[idx_b - 20:idx_b]
+            m_b = sum(win) / 20.0
+            if m_b > 0:
+                std_b = math.sqrt(sum((x - m_b) ** 2 for x in win) / 20.0)
+                bbw_vals.append((4.0 * std_b) / m_b)
+        curr_bbw = bbw_vals[-1] if bbw_vals else 0.0
+        sorted_bbw = sorted(bbw_vals)
+        bbw_p30 = sorted_bbw[int(len(sorted_bbw) * 0.30)] if sorted_bbw else curr_bbw
+        regime_ok = (curr_bbw <= bbw_p30) or (last_close >= ma16 * 0.9985)
 
         if layer_idx == 0:
             target_entry = ema_slow * (1.0 - self.step_pct)
@@ -307,41 +327,53 @@ class EMAMomentumStrategy:
         else:
             sorted_pos = sorted(positions, key=lambda x: float(x.get("fill_price", 0)))
             lowest_entry = float(sorted_pos[0].get("fill_price", current_price))
-            required_drop = self.step_pct * (1.0 + 0.15 * layer_idx)
+            red_legs = sum(1 for p in positions if current_price < float(p.get("fill_price", current_price)))
+            pressure = 1.0 + (0.25 * red_legs)
+            gap_min = self.step_pct
+            gap_max = 0.018 if "BTC" in pair_u else 0.022
+            required_drop = max(gap_min, min(gap_max, math.log(1.0 + 2.0 * norm_atr) * pressure))
             target_entry = lowest_entry * (1.0 - required_drop)
             rsi_limit = max(25.0, self.rsi_limit - 2.0)
             in_zone = last_close <= target_entry
+            regime_ok = True
 
         rsi_valid = rsi < rsi_limit
 
-        if in_zone and not (is_green_candle and rsi_valid and spread_valid):
+        if in_zone and not (is_green_candle and rsi_valid and spread_valid and regime_ok):
             reasons = []
             if not is_green_candle:
-                reasons.append("Menunggu penutupan candle hijau konfirmasi pantulan")
+                reasons.append("Menunggu candle hijau")
             if not rsi_valid:
                 reasons.append(f"RSI {rsi:.1f} >= {rsi_limit:.0f}")
             if not spread_valid:
                 reasons.append(f"Spread lebar ({spread_pct*100:.2f}%)")
+            if not regime_ok:
+                reasons.append(f"Regime downtrend (BBW {curr_bbw*100:.2f}% > P30 & Close < MA16)")
             return {
                 "action": "SKIPPED",
                 "pair": pair_u,
                 "trigger_price": current_price,
-                "reason": f"[{pair_u} Grid L{layer_idx+1}] " + ", ".join(reasons),
+                "reason": f"[{pair_u} Grid L{len(all_pair_pos)+1}] " + ", ".join(reasons),
                 "meta": {
                     "rsi": round(rsi, 2),
                     "atr": round(atr, 2),
                     "ema_fast": round(ema_fast, round_nd),
                     "ema_slow": round(ema_slow, round_nd),
-                    "layer": layer_idx + 1,
+                    "layer": len(all_pair_pos) + 1,
                     "target_entry": round(target_entry, round_nd)
                 }
             }
 
-        if not (in_zone and is_green_candle and rsi_valid and spread_valid):
+        if not (in_zone and is_green_candle and rsi_valid and spread_valid and regime_ok):
             return None
 
         weight = self.layer_weights[min(layer_idx, len(self.layer_weights) - 1)]
-        tp_price = round(current_price * (1.0 + self.tp_pct), round_nd)
+        roundtrip_cost = float(os.getenv("ROUNDTRIP_COST_PCT", "0.0044"))
+        if layer_idx == 0:
+            tp_price = round(current_price * (1.0 + self.tp_pct), round_nd)
+        else:
+            recover_pct = max(1.5 * norm_atr, roundtrip_cost + 0.0050)
+            tp_price = round(current_price * (1.0 + recover_pct), round_nd)
         sl_price = round(current_price * 0.65, round_nd)
         roundtrip_cost = float(os.getenv("ROUNDTRIP_COST_PCT", "0.0074"))
         net_tp_pct = self.tp_pct - roundtrip_cost
@@ -354,13 +386,13 @@ class EMAMomentumStrategy:
             "take_profit": tp_price,
             "stop_loss": sl_price,
             "layer_weight": weight,
-            "layer_num": layer_idx + 1,
+            "layer_num": len(all_pair_pos) + 1,
             "meta": {
                 "rsi": round(rsi, 2),
                 "atr": round(atr, 2),
                 "ema_fast": round(ema_fast, round_nd),
                 "ema_slow": round(ema_slow, round_nd),
-                "layer": layer_idx + 1,
+                "layer": len(all_pair_pos) + 1,
                 "layer_weight": weight,
                 "net_rr": round(net_tp_pct / 0.015, 2)
             }

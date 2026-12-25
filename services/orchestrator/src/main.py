@@ -16,9 +16,9 @@ DAILY_DRAWDOWN_EQUITY_PCT = float(os.getenv("DAILY_DRAWDOWN_EQUITY_PCT", "0.05")
 BASE_GRID_TP_PCT = float(os.getenv("GRID_TP_PCT", "0.042"))
 
 PAIR_PROFILES = {
-    "BTC/IDR": {"step_pct": 0.045, "tp_pct": 0.042, "rsi_limit": 35.0, "default_alloc": 0.60},
-    "SOL/IDR": {"step_pct": 0.055, "tp_pct": 0.052, "rsi_limit": 32.0, "default_alloc": 0.40},
-    "ETH/IDR": {"step_pct": 0.050, "tp_pct": 0.046, "rsi_limit": 34.0, "default_alloc": 0.40},
+    "BTC/IDR": {"step_pct": 0.0035, "tp_pct": 0.0115, "rsi_limit": 52.0, "default_alloc": 0.60},
+    "SOL/IDR": {"step_pct": 0.0050, "tp_pct": 0.0130, "rsi_limit": 50.0, "default_alloc": 0.40},
+    "ETH/IDR": {"step_pct": 0.0045, "tp_pct": 0.0125, "rsi_limit": 51.0, "default_alloc": 0.40},
 }
 
 def parse_pair_allocations(symbols: list) -> dict:
@@ -105,7 +105,8 @@ def check_risk_circuit_breaker() -> bool:
 def calculate_grid_volume(pair: str, price: float, layer_weight: float = 0.25) -> float:
     acc = broker.get_account_balance(pair)
     available_cash = float(acc.get("cash_balance", 0.0) or 0.0)
-    all_positions = get_open_positions()
+    # Hanya hitung posisi aktif di luar Hold Vault (id > 78) agar sisa kas bebas berputar di L4 & L5
+    all_positions = [p for p in get_open_positions() if int(p.get("id", 999)) > 78]
     total_basis = available_cash + sum(float(p.get("total_cost", 0.0) or 0.0) for p in all_positions)
     pair_budget = total_basis * PAIR_ALLOCATIONS.get(pair, 1.0 / max(1, len(TRADING_SYMBOLS)))
     pair_locked = sum(float(p.get("total_cost", 0.0) or 0.0) for p in all_positions if p.get("pair") == pair)
@@ -148,13 +149,75 @@ def listen_manual_close_events():
             except Exception as e:
                 sys_log(f"Error manual close: {e}", "ERROR", notify_telegram=True)
 
+
+def check_btc_correlation_brake(pair: str, current_price: float, open_positions: list) -> tuple:
+    pair_u = pair.upper()
+    if "BTC" in pair_u or "BTC/IDR" not in strategies or pair_u not in strategies:
+        return False, 0.0
+    btc_prices = strategies["BTC/IDR"].prices[-17:]
+    alt_prices = strategies[pair_u].prices[-17:]
+    if len(btc_prices) < 12 or len(alt_prices) < 12:
+        return False, 0.0
+    n = min(len(btc_prices), len(alt_prices)) - 1
+    btc_ret = [(btc_prices[-n + i] - btc_prices[-n + i - 1]) / btc_prices[-n + i - 1] for i in range(n) if btc_prices[-n + i - 1] > 0]
+    alt_ret = [(alt_prices[-n + i] - alt_prices[-n + i - 1]) / alt_prices[-n + i - 1] for i in range(n) if alt_prices[-n + i - 1] > 0]
+    m = min(len(btc_ret), len(alt_ret))
+    if m < 10:
+        return False, 0.0
+    btc_ret, alt_ret = btc_ret[-m:], alt_ret[-m:]
+    mean_b = sum(btc_ret) / m
+    mean_a = sum(alt_ret) / m
+    num = sum((btc_ret[i] - mean_b) * (alt_ret[i] - mean_a) for i in range(m))
+    den_b = sum((btc_ret[i] - mean_b) ** 2 for i in range(m)) ** 0.5
+    den_a = sum((alt_ret[i] - mean_a) ** 2 for i in range(m)) ** 0.5
+    if den_b == 0 or den_a == 0:
+        return False, 0.0
+    corr = num / (den_b * den_a)
+    btc_pos = [p for p in get_open_positions() if p["pair"] == "BTC/IDR" and int(p.get("id", 999)) > 78]
+    btc_live = last_known_prices.get("BTC/IDR", 0.0)
+    btc_red = False
+    if btc_pos and btc_live > 0:
+        tot_v = sum(float(p["volume"]) for p in btc_pos)
+        if tot_v > 0:
+            avg_btc = sum(float(p["fill_price"]) * float(p["volume"]) for p in btc_pos) / tot_v
+            btc_red = ((btc_live - avg_btc) / avg_btc) < -0.005
+    if len(open_positions) >= 1 and corr > 0.55 and btc_red:
+        return True, round(corr, 2)
+    return False, round(corr, 2)
+
 def process_grid_exits(pair: str, current_price: float):
-    positions = [p for p in get_open_positions() if p["pair"] == pair]
+    raw_positions = [p for p in get_open_positions() if p["pair"] == pair]
+    if not raw_positions: return
+    # Cek TP individual khusus tiket Hold Vault lama (id <= 78)
+    vault_pos = [p for p in raw_positions if int(p.get("id", 999)) <= 78]
+    for vp in vault_pos:
+        v_tp = float(vp.get("take_profit") or 0)
+        if v_tp > 0 and current_price >= v_tp:
+            sys_log(f"[{pair}] VAULT TP TERCAPAI! #{vp['ticket']} @ {current_price:,.0f} >= {v_tp:,.0f}")
+            close_single_position(vp, current_price, "VAULT_TAKE_PROFIT")
+    positions = [p for p in get_open_positions() if p["pair"] == pair and int(p.get("id", 999)) > 78]
     if not positions: return
+    # Jalur A (HERMES v3.1): RECOVER mandiri untuk Lapis #2 & #3
+    sorted_by_id = sorted(positions, key=lambda x: int(x.get("id", 0)))
+    recovered_any = False
+    for idx_p, pos in enumerate(sorted_by_id):
+        l_num = int(pos.get("layer_num") or (idx_p + 1))
+        tp_target = float(pos.get("take_profit") or 0)
+        _entry_p = float(pos.get('fill_price', 0) or 0)
+        _eff_tp = max(float(tp_target), _entry_p * 1.013) if _entry_p > 0 else float(tp_target)
+        if l_num >= 2 and _eff_tp > 0 and current_price >= _eff_tp:
+            sys_log(f"[{pair}] RECOVER Lapis #{l_num} TERCAPAI! {current_price:,.0f} >= TP {tp_target:,.0f}. Melepas lot bawah...")
+            close_single_position(pos, current_price, f"GRID_RECOVER_L{l_num}")
+            recovered_any = True
+    if recovered_any:
+        positions = [p for p in get_open_positions() if p["pair"] == pair]
+        if not positions: return
+
+    # Jalur B: GRID_AVG_TAKE_PROFIT & DISASTER_STOP_LOSS
     tot_vol = sum(float(p["volume"]) for p in positions)
     if tot_vol <= 0: return
     avg_entry = sum(float(p.get("total_cost") or (float(p["fill_price"]) * float(p["volume"]))) for p in positions) / tot_vol
-    weighted_tp = avg_entry * (1.0 + (strategies[pair].tp_pct if pair in strategies else BASE_GRID_TP_PCT))
+    weighted_tp = avg_entry * (1.0035 + (strategies[pair].tp_pct if pair in strategies else BASE_GRID_TP_PCT))
     if current_price >= weighted_tp:
         sys_log(f"[{pair}] GRID TARGET TERCAPAI! {current_price:,.0f} >= Avg TP {weighted_tp:,.0f}. Menutup siklus...")
         for pos in positions: close_single_position(pos, current_price, "GRID_AVG_TAKE_PROFIT")
@@ -162,6 +225,25 @@ def process_grid_exits(pair: str, current_price: float):
     for pos in positions:
         if pos.get("stop_loss") and current_price <= float(pos["stop_loss"]):
             close_single_position(pos, current_price, "DISASTER_STOP_LOSS")
+
+def check_macro_blackout():
+    try:
+        m_path = "/app/data/macro_events.json"
+        if not os.path.exists(m_path):
+            return False, ""
+        with open(m_path, "r") as mf:
+            ev_list = json.load(mf)
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        for ev in ev_list:
+            if not ev.get("enabled", True):
+                continue
+            s_dt = datetime.datetime.fromisoformat(ev["start_utc"].replace("Z", "+00:00"))
+            e_dt = datetime.datetime.fromisoformat(ev["end_utc"].replace("Z", "+00:00"))
+            if s_dt <= now_utc <= e_dt:
+                return True, ev.get("name", "High-Impact Macro Event")
+    except Exception:
+        pass
+    return False, ""
 
 def dispatch_trade_proposal(proposal: dict):
     if r.get("hermes:kill_switch") == "active" or not check_risk_circuit_breaker(): return
@@ -190,7 +272,7 @@ def dispatch_trade_proposal(proposal: dict):
                     record_order(trade_id=trade_id, ticket=exec_res["ticket"], pair=exec_res["pair"], action=exec_res["action"],
                                  contract_type="SPOT", volume=exec_res["volume"], fill_price=exec_res["fill_price"],
                                  total_cost=exec_res["total_cost"], remaining_balance=exec_res["remaining_balance"],
-                                 tp=tp, sl=sl, status="OPEN", fill_fee=exec_res.get("fee", 0.0))
+                                 tp=tp, sl=sl, status="OPEN", fill_fee=exec_res.get("fee", 0.0), layer_num=layer_num)
                     record_audit(trade_id, pair, "APPROVED", f"Syariah Spot 1:1 ({pair} Grid Lapis #{layer_num})")
                     meta = proposal.get("meta", {})
                     sys_log(f"[{pair}] GRID LAPIS #{layer_num} FILLED: #{exec_res['ticket']} @ {exec_res['fill_price']:,.0f} | TP: {tp:,.0f} | RSI: {meta.get('rsi')}")
@@ -235,7 +317,7 @@ def update_telemetry(pair: str, price: float):
 def start_automated_loop():
     global last_known_prices
     alloc_summary = ", ".join([f"{s} ({PAIR_ALLOCATIONS[s]*100:.0f}%)" for s in TRADING_SYMBOLS])
-    sys_log(f"HERMES v3 Multi-Pair Spot Grid Aktif! Pairs: {alloc_summary} | TF {os.getenv('TRADING_TIMEFRAME', '1h')}")
+    sys_log(f"HERMES v3.1 Full (ATR + RECOVER + Regime + CorrBrake) Aktif! Pairs: {alloc_summary} | TF {os.getenv('TRADING_TIMEFRAME', '1h')}")
     threading.Thread(target=listen_manual_close_events, daemon=True).start()
 
     for pair in TRADING_SYMBOLS:
@@ -275,6 +357,10 @@ def start_automated_loop():
                     open_positions = [p for p in get_open_positions() if p["pair"] == pair]
                     if len(open_positions) < strat.max_layers:
                         proposal = strat.evaluate_signal(pair, current_price, open_positions=open_positions) if is_new_bar else None
+                        if proposal and proposal.get("action") == "BUY":
+                            brake_on, corr_val = check_btc_correlation_brake(pair, current_price, open_positions)
+                            if brake_on:
+                                proposal = {"action": "SKIPPED", "pair": pair, "trigger_price": current_price, "reason": f"[{pair} Grid L{len(open_positions)+1}] Rem Korelasi BTC aktif (Corr 4h: {corr_val:.2f} > 0.55 & BTC merah)", "meta": proposal.get("meta", {})}
                         update_telemetry(pair, current_price)
                         if proposal:
                             if proposal.get("action") == "SKIPPED":
