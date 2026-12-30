@@ -176,9 +176,9 @@ class CCXTSpotBroker:
                     if cur_status in ('closed', 'canceled'):
                         break
                     try:
-                        self.client.cancel_order(order_id, symbol, {'type': order_side})
+                        self.client.cancel_order(order_id, symbol, {'side': order_side})
                     except Exception:
-                        self.client.cancel_order(order_id, symbol)
+                        self.client.cancel_order(order_id, symbol, {'side': order_side, 'type': order_side})
                     time.sleep(0.8)
                     last = self.client.fetch_order(order_id, symbol)
                     if (last.get('status') or '').lower() in ('closed', 'canceled'):
@@ -227,7 +227,7 @@ class CCXTSpotBroker:
         market = self._market(order.get('symbol', ''))
         real_symbol = market.get('symbol') or order.get('symbol')
         try:
-            self.client.cancel_order(order['id'], real_symbol)
+            self.client.cancel_order(order['id'], real_symbol, {'side': side})
         except Exception:
             order['_cancel_failed'] = True
             return order
