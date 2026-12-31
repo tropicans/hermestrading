@@ -105,8 +105,7 @@ def check_risk_circuit_breaker() -> bool:
 def calculate_grid_volume(pair: str, price: float, layer_weight: float = 0.25) -> float:
     acc = broker.get_account_balance(pair)
     available_cash = float(acc.get("cash_balance", 0.0) or 0.0)
-    # Hanya hitung posisi aktif di luar Hold Vault (id > 78) agar sisa kas bebas berputar di L4 & L5
-    all_positions = [p for p in get_open_positions() if int(p.get("id", 999)) > 78]
+    all_positions = get_open_positions()
     total_basis = available_cash + sum(float(p.get("total_cost", 0.0) or 0.0) for p in all_positions)
     pair_budget = total_basis * PAIR_ALLOCATIONS.get(pair, 1.0 / max(1, len(TRADING_SYMBOLS)))
     pair_locked = sum(float(p.get("total_cost", 0.0) or 0.0) for p in all_positions if p.get("pair") == pair)
@@ -173,7 +172,7 @@ def check_btc_correlation_brake(pair: str, current_price: float, open_positions:
     if den_b == 0 or den_a == 0:
         return False, 0.0
     corr = num / (den_b * den_a)
-    btc_pos = [p for p in get_open_positions() if p["pair"] == "BTC/IDR" and int(p.get("id", 999)) > 78]
+    btc_pos = [p for p in get_open_positions() if p["pair"] == "BTC/IDR"]
     btc_live = last_known_prices.get("BTC/IDR", 0.0)
     btc_red = False
     if btc_pos and btc_live > 0:
@@ -185,17 +184,28 @@ def check_btc_correlation_brake(pair: str, current_price: float, open_positions:
         return True, round(corr, 2)
     return False, round(corr, 2)
 
+
+TRAIL_STATE_FILE = "/app/data/trail_state.json"
+def load_trail_state():
+    try:
+        if os.path.exists(TRAIL_STATE_FILE):
+            with open(TRAIL_STATE_FILE, "r") as tf:
+                return json.load(tf)
+    except Exception:
+        pass
+    return {}
+
+def save_trail_state(state):
+    try:
+        with open(TRAIL_STATE_FILE, "w") as tf:
+            json.dump(state, tf)
+    except Exception:
+        pass
+
+TRAIL_STATE = load_trail_state()
+
 def process_grid_exits(pair: str, current_price: float):
-    raw_positions = [p for p in get_open_positions() if p["pair"] == pair]
-    if not raw_positions: return
-    # Cek TP individual khusus tiket Hold Vault lama (id <= 78)
-    vault_pos = [p for p in raw_positions if int(p.get("id", 999)) <= 78]
-    for vp in vault_pos:
-        v_tp = float(vp.get("take_profit") or 0)
-        if v_tp > 0 and current_price >= v_tp:
-            sys_log(f"[{pair}] VAULT TP TERCAPAI! #{vp['ticket']} @ {current_price:,.0f} >= {v_tp:,.0f}")
-            close_single_position(vp, current_price, "VAULT_TAKE_PROFIT")
-    positions = [p for p in get_open_positions() if p["pair"] == pair and int(p.get("id", 999)) > 78]
+    positions = [p for p in get_open_positions() if p["pair"] == pair]
     if not positions: return
     # Jalur A (HERMES v3.1): RECOVER mandiri untuk Lapis #2 & #3
     sorted_by_id = sorted(positions, key=lambda x: int(x.get("id", 0)))
@@ -203,9 +213,7 @@ def process_grid_exits(pair: str, current_price: float):
     for idx_p, pos in enumerate(sorted_by_id):
         l_num = int(pos.get("layer_num") or (idx_p + 1))
         tp_target = float(pos.get("take_profit") or 0)
-        _entry_p = float(pos.get('fill_price', 0) or 0)
-        _eff_tp = max(float(tp_target), _entry_p * 1.013) if _entry_p > 0 else float(tp_target)
-        if l_num >= 2 and _eff_tp > 0 and current_price >= _eff_tp:
+        if l_num >= 2 and tp_target > 0 and current_price >= tp_target:
             sys_log(f"[{pair}] RECOVER Lapis #{l_num} TERCAPAI! {current_price:,.0f} >= TP {tp_target:,.0f}. Melepas lot bawah...")
             close_single_position(pos, current_price, f"GRID_RECOVER_L{l_num}")
             recovered_any = True
@@ -213,12 +221,40 @@ def process_grid_exits(pair: str, current_price: float):
         positions = [p for p in get_open_positions() if p["pair"] == pair]
         if not positions: return
 
-    # Jalur B: GRID_AVG_TAKE_PROFIT & DISASTER_STOP_LOSS
+    # Jalur B: GRID_AVG_TAKE_PROFIT (seluruh siklus) & DISASTER_STOP_LOSS
     tot_vol = sum(float(p["volume"]) for p in positions)
     if tot_vol <= 0: return
     avg_entry = sum(float(p.get("total_cost") or (float(p["fill_price"]) * float(p["volume"]))) for p in positions) / tot_vol
-    weighted_tp = avg_entry * (1.0035 + (strategies[pair].tp_pct if pair in strategies else BASE_GRID_TP_PCT))
-    if current_price >= weighted_tp:
+    weighted_tp = avg_entry * (1.0045 + (strategies[pair].tp_pct if pair in strategies else BASE_GRID_TP_PCT))
+    trail_act = avg_entry * 1.013
+    if len(positions) == 1:
+        st = TRAIL_STATE.get(pair)
+        if st and st.get('active'):
+            peak = max(float(st.get('peak', current_price)), float(current_price))
+            if peak > float(st.get('peak', 0)):
+                TRAIL_STATE[pair] = {'active': True, 'peak': peak}
+                save_trail_state(TRAIL_STATE)
+            trail_stop = peak * 0.997
+            if current_price <= trail_stop:
+                print(f'[{pair}] TRAILING TP L1 TERPICU! Harga {current_price:,.0f} <= {trail_stop:,.0f} (Peak: {peak:,.0f})')
+                TRAIL_STATE.pop(pair, None)
+                save_trail_state(TRAIL_STATE)
+                trigger_avg_tp = True
+            else:
+                trigger_avg_tp = False
+        elif current_price >= trail_act:
+            TRAIL_STATE[pair] = {'active': True, 'peak': float(current_price)}
+            save_trail_state(TRAIL_STATE)
+            print(f'[{pair}] TRAILING TP L1 AKTIF @ {current_price:,.0f} (batas turun -0.3%: {current_price * 0.997:,.0f})')
+            trigger_avg_tp = False
+        else:
+            trigger_avg_tp = False
+    else:
+        if pair in TRAIL_STATE:
+            TRAIL_STATE.pop(pair, None)
+            save_trail_state(TRAIL_STATE)
+        trigger_avg_tp = current_price >= weighted_tp
+    if trigger_avg_tp:
         sys_log(f"[{pair}] GRID TARGET TERCAPAI! {current_price:,.0f} >= Avg TP {weighted_tp:,.0f}. Menutup siklus...")
         for pos in positions: close_single_position(pos, current_price, "GRID_AVG_TAKE_PROFIT")
         return
